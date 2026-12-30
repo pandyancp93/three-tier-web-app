@@ -1,0 +1,8 @@
+import {useEffect,useState} from "react";
+export default function App(){
+ const [items,setItems]=useState([]),[name,setName]=useState(""),[status,setStatus]=useState("Connecting...");
+ async function load(){try{const r=await fetch("/api/items");if(!r.ok)throw Error(`API ${r.status}`);const d=await r.json();setItems(d.items);setStatus("Connected to Flask API and PostgreSQL");}catch(e){setStatus(`Connection error: ${e.message}`);}}
+ async function add(e){e.preventDefault();if(!name.trim())return;try{const r=await fetch("/api/items",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:name.trim()})});if(!r.ok)throw Error(`API ${r.status}`);setName("");await load();}catch(e){setStatus(e.message);}}
+ useEffect(()=>{load();},[]);
+ return <main className="wrap"><section className="card"><p className="eyebrow">AWS · Docker · Jenkins · GitHub</p><h1>Three-Tier DevOps Demo</h1><p>React → Flask REST API → PostgreSQL</p><div className="status">{status}</div><form onSubmit={add}><label htmlFor="item">Add an item</label><div className="input"><input id="item" value={name} maxLength="200" onChange={e=>setName(e.target.value)} placeholder="Example: First deployment"/><button>Save</button></div></form><h2>Saved items</h2>{items.length===0?<p>No items yet.</p>:<ul>{items.map(x=><li key={x.id}>{x.name}<small>{new Date(x.created_at).toLocaleString()}</small></li>)}</ul>}<button className="refresh" type="button" onClick={load}>Refresh</button></section></main>;
+}
