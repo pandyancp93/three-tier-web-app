@@ -16,12 +16,20 @@ pipeline {
     }
 
     environment {
+        // CHANGE THESE TWO VALUES
         APP_SERVER = 'deploy@REPLACE_WITH_APP_SERVER_PRIVATE_IP'
+        APP_PUBLIC_URL = 'http://REPLACE_WITH_APP_SERVER_PUBLIC_IP'
+
         APP_DIR = '/opt/three-tier'
+
         IMAGE_TAG = "${BUILD_NUMBER}"
     }
 
     stages {
+
+        // ==========================================
+        // 1. CHECKOUT SOURCE CODE
+        // ==========================================
 
         stage('Checkout') {
             steps {
@@ -29,30 +37,57 @@ pipeline {
             }
         }
 
+        // ==========================================
+        // 2. BACKEND UNIT TESTS
+        // ==========================================
+
         stage('Backend Unit Tests') {
             steps {
                 sh '''
-                    docker build -t three-tier-api:test ./backend
+                    echo "Building backend test image..."
 
-                    docker run --rm --entrypoint python three-tier-api:test \
+                    docker build \
+                        -t three-tier-api:test \
+                        ./backend
+
+                    echo "Running backend unit tests..."
+
+                    docker run --rm \
+                        --entrypoint python \
+                        three-tier-api:test \
                         -m unittest discover -s tests -v
+
+                    echo "Backend tests completed successfully."
                 '''
             }
         }
 
+        // ==========================================
+        // 3. FILESYSTEM SECURITY SCAN
+        // ==========================================
+
         stage('Filesystem Security Scan') {
             steps {
                 sh '''
+                    echo "Starting Trivy filesystem scan..."
+
                     trivy fs \
                         --scanners vuln,secret,misconfig \
                         --severity HIGH,CRITICAL \
                         --exit-code 1 \
                         .
+
+                    echo "Filesystem security scan completed."
                 '''
             }
         }
 
+        // ==========================================
+        // 4. OPTIONAL SONARQUBE
+        // ==========================================
+
         stage('Optional SonarQube') {
+
             when {
                 expression {
                     return params.ENABLE_SONAR
@@ -61,13 +96,17 @@ pipeline {
 
             steps {
                 withSonarQubeEnv('sonarqube') {
+
                     withCredentials([
                         string(
                             credentialsId: 'sonarqube-token',
                             variable: 'SONAR_TOKEN'
                         )
                     ]) {
+
                         sh '''
+                            echo "Starting SonarQube analysis..."
+
                             docker run --rm \
                                 -e SONAR_HOST_URL="$SONAR_HOST_URL" \
                                 -e SONAR_TOKEN="$SONAR_TOKEN" \
@@ -76,14 +115,22 @@ pipeline {
                                 -Dsonar.projectKey=three-tier-devops \
                                 -Dsonar.sources=frontend/src,backend \
                                 -Dsonar.exclusions=backend/tests/**
+
+                            echo "SonarQube analysis completed."
                         '''
                     }
                 }
             }
         }
 
+        // ==========================================
+        // 5. BUILD DOCKER IMAGES
+        // ==========================================
+
         stage('Build Docker Images') {
+
             steps {
+
                 withCredentials([
                     usernamePassword(
                         credentialsId: 'dockerhub-creds',
@@ -91,22 +138,48 @@ pipeline {
                         passwordVariable: 'DH_TOKEN'
                     )
                 ]) {
+
                     sh '''
-                        docker build \
+                        set -eu
+
+                        echo "===================================="
+                        echo "Building Backend API Image"
+                        echo "===================================="
+
+                        docker build --pull \
                             -t "$DH_USER/three-tier-api:$IMAGE_TAG" \
                             ./backend
 
-                        docker build \
+                        echo "Backend image build successful."
+
+                        echo "===================================="
+                        echo "Building Frontend Image"
+                        echo "===================================="
+
+                        docker build --pull \
                             -t "$DH_USER/three-tier-frontend:$IMAGE_TAG" \
                             ./frontend
+
+                        echo "Frontend image build successful."
+
+                        echo "===================================="
+                        echo "Available Docker Images"
+                        echo "===================================="
+
+                        docker images | grep "$DH_USER/three-tier"
                     '''
                 }
             }
         }
 
-        // UPDATED SECURITY SCAN STAGE
+        // ==========================================
+        // 6. DOCKER IMAGE SECURITY SCAN
+        // ==========================================
+
         stage('Docker Image Security Scan') {
+
             steps {
+
                 withCredentials([
                     usernamePassword(
                         credentialsId: 'dockerhub-creds',
@@ -114,33 +187,50 @@ pipeline {
                         passwordVariable: 'DH_TOKEN'
                     )
                 ]) {
+
                     sh '''
-                        echo "Scanning API Docker image..."
+                        set -eu
+
+                        echo "===================================="
+                        echo "Scanning Backend API Image"
+                        echo "===================================="
 
                         trivy image \
+                            --scanners vuln \
                             --severity HIGH,CRITICAL \
                             --ignore-unfixed \
                             --exit-code 1 \
                             "$DH_USER/three-tier-api:$IMAGE_TAG"
 
-                        echo "API image scan completed."
+                        echo "Backend security scan passed."
 
-                        echo "Scanning Frontend Docker image..."
+                        echo "===================================="
+                        echo "Scanning Frontend Image"
+                        echo "===================================="
 
                         trivy image \
+                            --scanners vuln \
                             --severity HIGH,CRITICAL \
                             --ignore-unfixed \
                             --exit-code 1 \
                             "$DH_USER/three-tier-frontend:$IMAGE_TAG"
 
-                        echo "Frontend image scan completed."
+                        echo "Frontend security scan passed."
+
+                        echo "All image security scans completed."
                     '''
                 }
             }
         }
 
+        // ==========================================
+        // 7. PUSH IMAGES TO DOCKER HUB
+        // ==========================================
+
         stage('Push to Docker Hub') {
+
             steps {
+
                 withCredentials([
                     usernamePassword(
                         credentialsId: 'dockerhub-creds',
@@ -148,81 +238,175 @@ pipeline {
                         passwordVariable: 'DH_TOKEN'
                     )
                 ]) {
+
                     sh '''
-                        echo "$DH_TOKEN" | docker login \
-                            -u "$DH_USER" --password-stdin
+                        set -eu
 
-                        docker push "$DH_USER/three-tier-api:$IMAGE_TAG"
+                        cleanup() {
+                            docker logout >/dev/null 2>&1 || true
+                        }
 
-                        docker push "$DH_USER/three-tier-frontend:$IMAGE_TAG"
+                        trap cleanup EXIT
 
-                        docker logout
+                        echo "Logging in to Docker Hub..."
+
+                        printf '%s' "$DH_TOKEN" | \
+                            docker login \
+                            -u "$DH_USER" \
+                            --password-stdin
+
+                        echo "Pushing Backend API Image..."
+
+                        docker push \
+                            "$DH_USER/three-tier-api:$IMAGE_TAG"
+
+                        echo "Pushing Frontend Image..."
+
+                        docker push \
+                            "$DH_USER/three-tier-frontend:$IMAGE_TAG"
+
+                        echo "Both images pushed successfully."
                     '''
                 }
             }
         }
 
+        // ==========================================
+        // 8. DEPLOY USING DOCKER COMPOSE
+        // ==========================================
+
         stage('Deploy') {
+
             steps {
+
                 sshagent(credentials: ['app-server-ssh']) {
+
                     sh '''
+                        set -eu
+
+                        echo "Starting deployment..."
+
+                        ssh -o StrictHostKeyChecking=accept-new \
+                            "$APP_SERVER" \
+                            "mkdir -p '$APP_DIR/database'"
+
+                        echo "Copying Docker Compose file..."
+
                         scp -o StrictHostKeyChecking=accept-new \
                             docker-compose.yml \
                             "$APP_SERVER:$APP_DIR/docker-compose.yml"
+
+                        echo "Copying database initialization file..."
 
                         scp -o StrictHostKeyChecking=accept-new \
                             database/init.sql \
                             "$APP_SERVER:$APP_DIR/database/init.sql"
 
+                        echo "Pulling latest application images..."
+
                         ssh -o StrictHostKeyChecking=accept-new \
                             "$APP_SERVER" \
                             "cd '$APP_DIR' && \
-                            IMAGE_TAG='$IMAGE_TAG' docker compose pull && \
-                            IMAGE_TAG='$IMAGE_TAG' docker compose up -d --remove-orphans && \
-                            docker compose ps"
+                            IMAGE_TAG='$IMAGE_TAG' docker compose pull"
+
+                        echo "Starting application containers..."
+
+                        ssh -o StrictHostKeyChecking=accept-new \
+                            "$APP_SERVER" \
+                            "cd '$APP_DIR' && \
+                            IMAGE_TAG='$IMAGE_TAG' \
+                            docker compose up -d --remove-orphans"
+
+                        echo "Deployment container status..."
+
+                        ssh -o StrictHostKeyChecking=accept-new \
+                            "$APP_SERVER" \
+                            "cd '$APP_DIR' && docker compose ps"
+
+                        echo "Deployment completed."
                     '''
                 }
             }
         }
 
+        // ==========================================
+        // 9. APPLICATION HEALTH CHECK
+        // ==========================================
+
         stage('Health Check') {
+
             steps {
+
                 sh '''
+                    set -eu
+
                     echo "Checking application health..."
 
                     for n in $(seq 1 18); do
 
-                        if curl --fail --silent \
-                            "http://REPLACE_WITH_APP_SERVER_PUBLIC_IP/api/health"; then
+                        if curl \
+                            --fail \
+                            --silent \
+                            --show-error \
+                            --connect-timeout 5 \
+                            --max-time 10 \
+                            "$APP_PUBLIC_URL/api/health"; then
 
-                            echo "Health check passed!"
+                            echo "===================================="
+                            echo "APPLICATION HEALTH CHECK PASSED"
+                            echo "===================================="
+
                             exit 0
-
                         fi
 
-                        echo "Waiting for application..."
+                        echo "Attempt $n failed. Waiting for application..."
+
                         sleep 10
 
                     done
 
-                    echo "Health check failed!"
+                    echo "===================================="
+                    echo "APPLICATION HEALTH CHECK FAILED"
+                    echo "===================================="
+
                     exit 1
                 '''
             }
         }
     }
 
+    // ==========================================
+    // 10. POST BUILD ACTIONS
+    // ==========================================
+
     post {
+
         always {
             sh 'docker image prune -f || true'
         }
 
         success {
-            echo "Deployment succeeded. Image tag: ${IMAGE_TAG}"
+            echo """
+                ====================================
+                PIPELINE SUCCESS
+                ====================================
+                Application: Three-Tier Web App
+                Docker Image Tag: ${IMAGE_TAG}
+                Deployment: Successful
+                ====================================
+            """
         }
 
         failure {
-            echo "Pipeline failed. Check the failed stage and application logs."
+            echo """
+                ====================================
+                PIPELINE FAILED
+                ====================================
+                Check the failed stage.
+                Review Jenkins Console Output.
+                Check Docker and application logs.
+                ====================================
+            """
         }
     }
 }
